@@ -393,10 +393,14 @@ sample):
 
 ```bash
 /bin/ls -la /var/lib/av-quarantine/
-# expect: <timestamp>_<original-basename>.quarantined, mode ----------
+# expect: <pid>_<nanotime>_<original-basename>.quarantined, mode ----------
 ```
 
-Confirm the original is gone from its old location, and that the quarantined
+Confirm the original is gone from its old location — quarantine is best
+effort and a failure still returns a MALICIOUS verdict, so check for the
+`avd: QUARANTINED` line rather than assuming the kill implies containment
+(see [avd Daemon](avd-Daemon#quarantine-is-best-effort--the-verdict-is-not-conditional-on-it)).
+Confirm too that the quarantined
 copy genuinely can't be read or executed even as root without an explicit
 `chmod` back.
 

@@ -73,7 +73,9 @@ is the reason the gate exists in `avd` rather than as a better kprobe.
 ## Scope note on quarantine
 
 Only detections that go through `avd` (YARA, API heuristics, ELF analysis,
-entropy, fuzzy hash) get their file quarantined — moved and `chmod 0000`'d.
+entropy, fuzzy hash) get their file quarantined — moved and `chmod 0000`'d
+on a best-effort basis: the verdict is emitted either way, so a quarantine
+failure kills the process without containing the file.
 Kernel-only detections (exact signature match, behavioral heuristics) still
 only kill the process.
 

@@ -68,16 +68,41 @@ see [Fanotify Exec Gate](Fanotify-Exec-Gate#what-fail-closed-does-and-doesnt-cov
 ## Quarantine
 
 On a MALICIOUS verdict the file is moved to the quarantine directory as
-`<timestamp>_<original-basename>.quarantined` and `chmod 0000`'d:
+`<pid>_<monotonic-nanotime>_<original-basename>.quarantined` and `chmod
+0000`'d:
 
 ```bash
 ls -la /var/lib/av-quarantine/
-# expect: ---------- ... 1771027200_eicar.com.quarantined
+# expect: ---------- ... 4127_193847000123456_eicar.com.quarantined
 ```
+
+The pid-plus-nanosecond prefix replaced an earlier `<epoch>_<basename>`:
+two files with the same basename quarantined inside the same wall-clock
+second collided on that name, and the second one silently clobbered the
+first.
 
 Confirm the original is gone from its old location, and that the quarantined
 copy genuinely can't be read or executed even as root without an explicit
 `chmod` back first.
+
+### Quarantine is best effort — the verdict is not conditional on it
+
+`quarantine_file()` returns `void`, and the MALICIOUS verdict is set *before*
+it is called. Every failure inside it is logged to stderr and nothing more:
+
+| Failure | Result |
+|---|---|
+| quarantine directory unusable | original left in place |
+| `linkat()` and the copy fallback both fail | original left in place |
+| `unlink()` of the original fails after the copy landed | file exists in **both** places |
+
+The kernel still receives `VERDICT=1` in all three cases and still kills the
+exec'ing process, so *detection* doesn't degrade — *containment* does. Nothing
+reports the failure back to the kernel, so **a `dmesg` kill line is not by
+itself evidence that the file was contained.** Check `avd`'s own output for
+the `avd: QUARANTINED "<path>" -> "<dest>"` line (with a trailing
+`(copy fallback)` when `linkat()` failed and the copy path was used), or
+`journalctl -u avd` if it's running under systemd.
 
 ### TOCTOU handling
 
