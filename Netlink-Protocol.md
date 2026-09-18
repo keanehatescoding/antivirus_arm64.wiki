@@ -1,0 +1,209 @@
+> **Mirrored page.** The source of truth for this document is
+> [`docs/netlink-protocol.md`](https://github.com/keanehatescoding/antivirus_arm64/blob/master/docs/netlink-protocol.md)
+> in the repository. Edit it there; this page is a copy kept in step with it.
+
+---
+
+# Kernel ↔ Daemon Protocol (Generic Netlink)
+
+This document + `av/netlink_chan.{c,h}` + `userspace/avd/` establish the
+request/response channel. The scan logic that answers on it — weighted YARA
+scoring, entropy/ELF heuristics, then ssdeep and TLSH fuzzy hashing — landed
+inside `avd` later and is documented separately (see the wiki's *Detection
+Rules* and *avd Daemon* pages); this file covers only the channel.
+
+## Why Generic Netlink
+
+Plain `/proc` works for occasional writes (adding signatures — see
+`sigtable.c`) but has no natural way for the **kernel to initiate** a
+message and get a **correlated reply** back per-event. Generic Netlink
+(genl) is the standard mechanism for this in Linux (systemd, udev,
+nl80211 all use it) and doesn't require reserving a new protocol number
+in the kernel headers the way a raw `NETLINK_*` family would.
+
+## Message flow
+
+```
+ kernel module                          avd (userspace daemon)
+ --------------                          ----------------------
+ module load
+   |
+   |<--------- AV_C_REGISTER ------------|   daemon starts, registers
+   |           (captures daemon's                its netlink port ID
+   |            portid for unicast)
+   |
+ [execve on an unknown file - no
+  signature match in sigtable]
+   |
+   |---------- AV_C_SCAN_REQUEST ------->|   unicast to daemon's portid
+   |           REQID, PID, PATH,             (kernel generates a unique
+   |           SHA256                        REQID per request)
+   |
+   |                                     [ daemon opens the file, runs
+   |                                       weighted YARA, then ssdeep,
+   |                                       then TLSH; quarantines on a
+   |                                       MALICIOUS verdict ]
+   |
+   |<--------- AV_C_VERDICT -------------|   REQID (echoed back),
+   |           VERDICT (0=clean/                VERDICT, RULE_NAME
+   |           1=malicious), RULE_NAME
+   |
+ [workqueue thread was blocked in
+  av_netlink_scan_request(), wakes
+  up via completion, matched by
+  REQID; kills the process if
+  VERDICT=malicious]
+```
+
+The workqueue thread (`av_work_fn` in `main.c`) blocks waiting for the
+verdict with a timeout (default 12000ms — the `daemon_timeout_ms`
+module param in `main.c`, tunable at load without rebuilding; raised
+from an earlier 2000ms default that was shorter than
+avd's own `SCAN_TIMEOUT_SECS` of 10s, which meant any scan taking
+longer than 2s had its verdict dropped here regardless of what avd
+decided) — this is safe because it's
+process context, not the atomic kprobe path. If the daemon isn't
+running, isn't registered, or takes too long, the request fails, and
+what happens next is now an **operator-configurable policy**, not a
+fixed choice: fail-open (the default — treat the file as clean and let
+the exec proceed) or fail-closed (kill it, same as a confirmed
+malicious verdict). Fail-open vs fail-closed is a real design decision
+— a security tool that fails open on timeout has a different threat
+model than one that fails closed (blocks execution until it gets an
+answer). Fail-open remains the default to avoid the daemon
+crashing/restarting becoming a denial-of-service against every
+unsigned exec on the system, but an operator running a
+hardened/high-assurance deployment who'd rather block on "no verdict"
+can flip it at runtime:
+
+```bash
+avctl policy get                    # fail-open | fail-closed
+avctl policy set fail-closed        # requires root, same as the other /proc writes
+avctl policy set fail-open          # back to the default
+```
+
+This is backed by `/proc/kernel_av_daemon_policy` (0644, single
+`atomic_t` in `main.c`) — see `daemon_policy_proc_write()`'s comment
+there for the exact accepted values (`fail-open`/`fail-closed`, plus a
+mandatory trailing newline, same convention as the other `/proc`
+write handlers). Resets to fail-open on every module load/unload, same
+as every other in-memory kernel-side state here; `avctl save`/`avctl
+load` round-trip it alongside signatures/trust/protected-paths if you
+want it to persist across reloads.
+
+**Timing caveat, found while building this:** the policy is read
+inside `av_work_fn()` — i.e. at *verdict* time, asynchronously,
+whenever that specific exec's workqueue item happens to run — not
+captured back at the kprobe/exec moment itself. A process that started
+(and was allowed past the kprobe) while this was still fail-open can
+still get killed if an operator flips it to fail-closed before that
+exec's work item is processed, since the check reads the *current*
+value, not the value at launch time. With no daemon connected the scan
+fails fast rather than waiting the full `daemon_timeout_ms`, so this
+window is normally small, but it's not zero — and it isn't scoped to
+some other process either: if you flip this from an interactive shell
+with no daemon running, don't be surprised if that shell's own recent
+exec gets caught by it too. Arguably defensible (fail-closed's whole
+point is not trusting anything in-flight you can't get a verdict for),
+but worth knowing before you flip it live rather than discovering it
+by watching your own shell die.
+
+## Commands
+
+| Command | Direction | Purpose |
+|---|---|---|
+| `AV_C_REGISTER` | daemon → kernel | Daemon announces itself; kernel stores its netlink port ID for future unicasts. **Only one daemon connection is supported** — a second `REGISTER` from a different portid while one is live is rejected with `-EBUSY` (logged at `pr_alert`); re-registering from the already-registered portid is an idempotent no-op. |
+| `AV_C_SCAN_REQUEST` | kernel → daemon | Kernel asks the daemon to analyze a file. |
+| `AV_C_VERDICT` | daemon → kernel | Daemon's answer, correlated by `REQID`. |
+
+## Attributes
+
+| Attribute | Type | Used in | Notes |
+|---|---|---|---|
+| `AV_A_REQID` | u64 | SCAN_REQUEST, VERDICT | Kernel-generated, monotonically increasing. Daemon must echo it back unchanged — this is how concurrent requests (multiple execve calls in flight at once) get matched to the right waiter. |
+| `AV_A_PID` | u32 | SCAN_REQUEST | PID of the process that's executing the file (informational for the daemon; the kernel does its own `pid_task()` lookup for the actual kill). |
+| `AV_A_PATH` | nul-string | SCAN_REQUEST | Absolute path to the file. |
+| `AV_A_SHA256` | nul-string | SCAN_REQUEST | Precomputed SHA-256 (kernel already computed it for the signature check, may as well forward it — saves the daemon a redundant hash for logging/caching). |
+| `AV_A_VERDICT` | u8 | VERDICT | `0` = clean, `1` = malicious. |
+| `AV_A_RULE_NAME` | nul-string | VERDICT | Which rule/heuristic matched, for logging. Optional/empty on a clean verdict. |
+
+## Known limitations (document these in your report)
+
+- **Single daemon only.** No multi-client support - only one daemon can
+  be registered at a time. A second `REGISTER` from a different portid
+  while one is live is rejected with `-EBUSY` and logged at `pr_alert`
+  (a same-portid re-REGISTER stays idempotent, and a dead daemon's
+  `NETLINK_URELEASE` clears the slot so its replacement can register).
+  **Fixed:** `REGISTER` and `VERDICT` now require
+  `GENL_ADMIN_PERM` (CAP_NET_ADMIN), and `VERDICT` is additionally
+  checked against the currently-registered daemon's portid, so an
+  unprivileged local process can no longer impersonate the daemon or
+  answer someone else's scan request. `avd` already runs under `sudo`
+  in every documented workflow, so this doesn't change how you run it -
+  it just closes a gap where anything unprivileged previously could
+  have disabled detection entirely by registering first.
+- **`avd` did not authenticate the sender of `AV_C_SCAN_REQUEST`.** The
+  kernel side checks `AV_C_VERDICT` against the registered daemon's
+  portid (see above), but `avd` itself never registers a `genl_family`
+  of its own - it's a plain client socket, so `GENL_ADMIN_PERM` (which
+  only gates access to a *kernel*-registered `.doit` handler) never
+  applied to messages arriving at `avd`. Any local process that knew
+  `avd`'s portid (which defaults to its pid via netlink autobind, so
+  as discoverable as `pgrep avd`) could unicast a forged
+  `SCAN_REQUEST` straight to it, bypassing the kernel and any
+  `CAP_NET_ADMIN` requirement - flooding the scan queue, or directing
+  the (typically root) daemon to scan/quarantine an attacker-chosen
+  path. **Fixed:** `msg_handler()` in `avd.c` now rejects any
+  `AV_C_SCAN_REQUEST` whose `nlmsg_pid` isn't `0` (kernel-origin).
+- **Module could be unloaded while a callback was still running.**
+  `genl_family` was missing `.module = THIS_MODULE`, so generic
+  netlink had no way to pin the module while `av_nl_register_doit()`
+  or `av_nl_verdict_doit()` was actively executing on another CPU —
+  an `rmmod` racing an in-flight callback from `avd` was a genuine
+  use-after-free of module `.text`, not just a theoretical one.
+  **Fixed** by adding `.module = THIS_MODULE` to the family struct.
+- **Fail-open on timeout/no-daemon**, as above. **Addressed:** no
+  longer a fixed choice — `avctl policy set fail-closed` makes it fail
+  closed instead, at runtime, no module reload needed. Fail-open
+  remains the default for the reason given above (avoid a crashed
+  daemon becoming a system-wide DoS); fail-closed is opt-in for
+  deployments that want it. Not calling this "fixed" outright since
+  it's a genuine tradeoff either way, not a bug — see the timing
+  caveat above the Commands table for a real, if narrow, hazard this
+  introduces (a flip to fail-closed can retroactively catch an
+  already-in-flight exec, including the flipping shell's own).
+- **The exec verdict this channel carries is computed from a pathname,
+  not from the file the kernel resolved.** Everything above is about
+  who may speak on this channel and what happens when nobody answers;
+  this is about the request itself being answerable for the wrong file.
+  The kprobe pre-handler copies the pathname with
+  `strncpy_from_user()` (which cannot fault in a cold page from atomic
+  context) and `av_work_fn()` re-opens that name later (a second lookup
+  to race). Issue #2 tracks both halves; `docs/evasion-findings.md` #5
+  has the full writeup. **Not fixable on this channel**, and not
+  fixable in the module at all: `security_add_hooks()` is `__init` and
+  unexported, so an `insmod`'d module can never register
+  `bprm_check_security` to get at the resolved file. **Addressed
+  alongside it, not on it:** `avd` can additionally run a fanotify
+  `FAN_OPEN_EXEC_PERM` gate that scans the kernel-supplied event fd
+  directly, which sidesteps this channel entirely for execs on the
+  mounts it covers. Opt-in and off by default -
+  `AVD_FANOTIFY_EXEC=1`, `AVD_FANOTIFY_MARK=/:/home` (required, no
+  default), optionally `AVD_FANOTIFY_FAIL_CLOSED=1` and
+  `AVD_FANOTIFY_THREADS=N`. The per-scan YARA budget is tunable via
+  `AVD_SCAN_TIMEOUT_SECS` (default 10, range 1-10: the tunable only
+  shortens - a longer budget would outrun av/main.c's daemon_timeout_ms
+  headroom and avctl's slow-verb budget; 0 is refused because YARA
+  treats it as "no timeout"). The kprobe path is unchanged
+  and still has both gaps, so this narrows the exposure rather than
+  removing it. See discussion #33 for why fanotify over an LSM, and
+  `tests/test_fanotify_exec_gate.sh` for what is and isn't covered by
+  tests.
+- **Kernel netlink API surface is version-sensitive**, same caveat as
+  the syscall-wrapper kprobe hooking — `genl_family` struct layout has
+  changed across kernel versions (notably where `.policy` lives). This
+  code targets the layout used in kernels 5.10+, which covers all
+  three CI targets (6.12/6.18/7.1.4), but is worth re-checking if you
+  ever build against something older.
+- `avd` now runs real detection logic (weighted YARA scoring with an
+  override tier, fuzzy hashing, quarantine)
