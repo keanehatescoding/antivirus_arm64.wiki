@@ -99,10 +99,24 @@ it is called. Every failure inside it is logged to stderr and nothing more:
 The kernel still receives `VERDICT=1` in all three cases and still kills the
 exec'ing process, so *detection* doesn't degrade — *containment* does. Nothing
 reports the failure back to the kernel, so **a `dmesg` kill line is not by
-itself evidence that the file was contained.** Check `avd`'s own output for
-the `avd: QUARANTINED "<path>" -> "<dest>"` line (with a trailing
-`(copy fallback)` when `linkat()` failed and the copy path was used), or
-`journalctl -u avd` if it's running under systemd.
+itself evidence that the file was contained.** That lives only in `avd`'s own
+output — and the two halves go to different streams:
+
+| Outcome | Stream | Line |
+|---|---|---|
+| success | **stdout** (`printf`) | `avd: QUARANTINED "<path>" -> "<dest>"`, plus a trailing `(copy fallback)` when `linkat()` failed and the copy path was used |
+| any failure above | **stderr** (`fprintf`) | `avd: quarantine ... failed: ...` |
+
+Under the systemd unit both land in the journal (`journalctl -u avd`); run by
+hand in a terminal, the success line is on stdout.
+
+**Buffering caveat.** `avd` never calls `setvbuf()`/`setlinebuf()`, so as soon
+as stdout isn't a tty — piped, redirected to a file, or handed to the journal
+— glibc block-buffers it while stderr stays unbuffered. A `QUARANTINED` line
+can therefore lag the failure lines around it by up to a buffer's worth of
+output, and is lost entirely if `avd` is `SIGKILL`ed before that buffer
+flushes. **Absence of the line in a journal snapshot is not proof quarantine
+failed; presence of a failure line is proof it did.**
 
 ### TOCTOU handling
 
