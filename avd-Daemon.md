@@ -44,12 +44,17 @@ For each `AV_C_SCAN_REQUEST`, in order, stopping at the first conviction:
    convicts on its own regardless of the numeric score. Compound rules are
    scored once, not once per sub-rule — the double-count was issue #14, fixed
    in #26/#37 and pinned by `tests/test_regression_10_14.sh`.
-2. **ssdeep fuzzy hash**, only on a YARA miss. Similarity score, higher is
-   more similar; threshold 60/100.
-3. **TLSH fuzzy hash**, only on an ssdeep miss too. `totalDiff()` is a
+2. **ssdeep fuzzy hash**, only when step 1 did not convict — which includes
+   a YARA match that scored *below* the threshold: those deliberately fall
+   through here rather than being declared clean, because a weak content
+   match plus a corpus hit is still worth convicting on. Similarity score,
+   higher is more similar; threshold 60/100.
+3. **TLSH fuzzy hash**, only when step 2 did not convict either. `totalDiff()` is a
    **distance** — lower is more similar, 0 is identical;
    `TLSH_MATCH_MAX_DIFF` is 30.
-4. **Quarantine** on any MALICIOUS verdict, then reply `AV_C_VERDICT`.
+4. **Quarantine** happens at the convicting stage itself, not after all
+   three — the first conviction quarantines and returns, so a file caught by
+   YARA is never fuzzy-hashed at all. Then reply `AV_C_VERDICT`.
 
 Both thresholds are starting points, not tuned values — see
 [Detection Rules](Detection-Rules#a-note-on-every-threshold-here).
