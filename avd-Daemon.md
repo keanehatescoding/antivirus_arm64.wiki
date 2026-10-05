@@ -222,8 +222,8 @@ avd [rules_dir] [corpus_file] [quarantine_dir] [tlsh_corpus_file]
 | `AVD_SCAN_THREADS` | 8 | 1–256 | scan worker pool size |
 | `AVD_SCAN_QUEUE_MAX` | 256 | 1–65536 | bounded scan queue depth |
 | `AVD_SCAN_TIMEOUT_SECS` | 10 | 1–10 | per-scan wall-clock budget |
-| `AVD_FANOTIFY_EXEC` | off | flag | enable the [exec gate](Fanotify-Exec-Gate) |
-| `AVD_FANOTIFY_MARK` | *(none)* | — | `:`-separated mount points to mark; **required** when the gate is on |
+| `AVD_FANOTIFY_EXEC` | *on* | tri-state | the [exec gate](Fanotify-Exec-Gate) — `0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` demands it (hard-fails without a mark); unset or unrecognised = default (on) |
+| `AVD_FANOTIFY_MARK` | *(none)* | — | `:`-separated mount points to mark; the gate only activates once at least one is named |
 | `AVD_FANOTIFY_FAIL_CLOSED` | off | flag | deny execs the gate couldn't reach a verdict on |
 | `AVD_FANOTIFY_THREADS` | 4 | 1–32 | fanotify responder threads |
 
@@ -233,6 +233,14 @@ an unrecognised value all mean off — so a typo in a unit file leaves a
 security feature disabled. Because that failure is silent by design, the
 *enabled* case is made loud instead: `fanexec_init()` prints exactly what it
 marked and in which mode.
+
+`AVD_FANOTIFY_EXEC` is the one exception, and the exception is deliberate.
+Its default is *on* rather than off (see
+[Fanotify Exec Gate](Fanotify-Exec-Gate)), so an unrecognised value falling
+through to "off" would be the silent-disable failure mode this table otherwise
+avoids. It is tri-state in `fanexec_parse_want()` instead — unset and
+unrecognised both fall back to the default (on), explicit affirmatives still
+hard-fail if marks are missing, and only an explicit negative turns it off.
 
 ## Why TLSH is vendored pure C
 

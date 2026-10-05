@@ -1,10 +1,19 @@
 # Fanotify Exec Gate
 
-An **opt-in, off-by-default** exec gate in `avd`, built on
-`FAN_OPEN_EXEC_PERM`. It is discussion #33's option C, and it closes both of
-issue #2's exec-time gaps — by construction, not by narrowing a window.
+An exec gate in `avd`, built on `FAN_OPEN_EXEC_PERM`. It is discussion #33's
+option C, and it closes both of issue #2's exec-time gaps — by construction,
+not by narrowing a window.
 
-Landed in `702dd3a` (2026-09-13). Lives in `avd.c`'s `fanexec_*` block.
+**On by default. Activates as soon as `AVD_FANOTIFY_MARK=<mountpoint>[:...]`
+names at least one mount** — there is deliberately no default mark set, since
+marking a mount suspends every exec on it until `avd` answers, so the scope is
+the operator's call. An install that never configures a mark is in the same
+state it was before the default flipped: `avd` keeps running, the gate stays
+inactive, and the kprobe path is the only exec check. `AVD_FANOTIFY_EXEC=0`
+turns the gate off entirely.
+
+Landed in `702dd3a` (2026-09-13); flipped default-on in `ada3afd` (2026-10-05).
+Lives in `avd.c`'s `fanexec_*` block.
 
 ## The problem it solves
 
@@ -58,16 +67,26 @@ semantics. **Only the exec verdict moves here.**
 ## Enabling it
 
 ```bash
-sudo AVD_FANOTIFY_EXEC=1 AVD_FANOTIFY_MARK=/:/home \
+sudo AVD_FANOTIFY_MARK=/:/home \
      userspace/avd/avd rules corpus/fuzzy_hashes.txt
 ```
 
+Setting `AVD_FANOTIFY_MARK` alone is enough — `AVD_FANOTIFY_EXEC` only has to
+exist to let an operator opt back out, or to demand the gate come up
+(hard-failing if it can't).
+
 | Variable | Default | Meaning |
 |---|---|---|
-| `AVD_FANOTIFY_EXEC=1` | off | enable the gate |
-| `AVD_FANOTIFY_MARK=/:/home` | **none** | `:`-separated mount points to mark. Required — there is deliberately no default |
+| `AVD_FANOTIFY_EXEC` | *on* (tri-state) | `0`/`false`/`no`/`off` disables; `1`/`true`/`yes`/`on` demands it (hard-fail without marks); unset or unrecognised = default-on |
+| `AVD_FANOTIFY_MARK=/:/home` | **none** | `:`-separated mount points to mark. Required to actually activate — there is deliberately no default |
 | `AVD_FANOTIFY_FAIL_CLOSED=1` | off (allow) | deny execs the gate could not reach a verdict on |
 | `AVD_FANOTIFY_THREADS=4` | 4 | responder threads, 1–32 |
+
+`AVD_FANOTIFY_EXEC` is tri-state rather than a plain bool so a typo in a unit
+file falls back to the default (on), not to silently off — the same reasoning
+as the strict parsing of the other flags, inverted because this one is on by
+default. The other `AVD_FANOTIFY_*` flags above are still the strict plain
+booleans described in [avd Daemon](avd-Daemon#environment).
 
 Requires **`CAP_SYS_ADMIN`**, **`CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y`**, and
 kernel **≥ 5.0** for `FAN_OPEN_EXEC_PERM`. `fanexec_init()` diagnoses each of
@@ -87,26 +106,44 @@ avd: fanotify exec gate active (4 responder thread(s), fail-open)
 > suggesting itself: permission events need a content class. `FAN_CLASS_NOTIF`
 > can watch execs but can never deny one.
 
-### Why off by default
+### Why on by default — but still gated on marks
 
-A fanotify permission mark **suspends every matching exec** until this daemon
-answers. Switching that on is an operational decision about a particular
-machine, not a packaging default. The gate also covers only the mounts named
-in `AVD_FANOTIFY_MARK`, and the kprobe path is unchanged and still has both
-gaps — so enabling it on one mount is not a reason to consider issue #2
-closed on a default install.
+The gate was opt-in through `702dd3a`..`ada3afd` on exactly this reasoning: a
+fanotify permission mark **suspends every matching exec** until this daemon
+answers, which is a decision about a particular machine rather than a
+packaging default. That reasoning still applies to the mark itself — there is
+deliberately no default `AVD_FANOTIFY_MARK` and never will be. What flipped is
+the extra `AVD_FANOTIFY_EXEC=1` knob that used to sit between an operator
+configuring a mark and the gate actually running: setting the one of those
+two variables that actually names scope is enough; the second only has to
+exist to let an operator explicitly opt back out, or to insist the gate come
+up (hard-failing if it can't).
 
-### Why it refuses to start rather than degrade
+The gate still covers only the mounts named in `AVD_FANOTIFY_MARK`, and the
+kprobe path is unchanged and still has both gaps — so an install that never
+configures marks is in the same state it was before the default flipped. See
+`SECURITY.md`'s "already-known tradeoffs" section for the posture this leaves
+the project in.
 
-`AVD_FANOTIFY_EXEC=1` with no `AVD_FANOTIFY_MARK`, a failed `fanotify_init()`,
-no mount that could be marked, or no responder thread that could be started —
-each aborts startup. A daemon that was told to gate execs and silently did not
-is worse than one that fails to come up.
+### How no-marks splits by want
 
-This is also why the *enabled* case is loud. Flag parsing is deliberately
-strict (only `1`/`true`/`yes`/`on` count), so a typo leaves the feature off
-silently; `fanexec_init()` compensates by printing exactly what it marked and
-in which mode.
+The no-marks branch is where the tri-state actually matters, because an
+operator who typed `AVD_FANOTIFY_EXEC=1` wants a hard fail, while an operator
+who typed nothing wants `avd` to keep running:
+
+| `AVD_FANOTIFY_EXEC` | `AVD_FANOTIFY_MARK` | behaviour |
+|---|---|---|
+| `1`/`true`/`yes`/`on` | unset | **hard-fail** — a daemon that was told to gate execs and silently did not is worse than one that fails to come up |
+| unset / unrecognised | unset | **soft-off** — one `avd: fanotify exec gate: AVD_FANOTIFY_MARK is unset, gate inactive` line, `avd` continues |
+| `0`/`false`/`no`/`off` | any | gate inactive, no log line beyond startup |
+| any value other than `0`/off | at least one mount | gate active |
+
+A failed `fanotify_init()`, no mount that could be marked, or no responder
+thread that could be started still aborts startup once the gate has gotten
+far enough to try.
+
+The *enabled* case is still loud: `fanexec_init()` prints exactly what it
+marked and in which mode.
 
 ## What fail-closed does and doesn't cover
 

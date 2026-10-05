@@ -26,7 +26,7 @@ launch.
                     │   · entropy, ELF analysis    │
                     │   · ssdeep → TLSH fuzzy hash │
                     │   · quarantine (root)        │
-                    │   · opt-in fanotify gate ────┼──► FAN_OPEN_EXEC_PERM
+                    │   · fanotify exec gate ──────┼──► FAN_OPEN_EXEC_PERM
                     └──────────┬───────────────────┘      (its own exec path)
                                │ Unix socket /run/avd/control.sock
                                ▼
@@ -44,13 +44,13 @@ writes through `pkexec avctl`. See [avctl CLI](avctl-CLI) and [av-gui](av-gui).
 Exec decisions can come from either of two independent mechanisms, and this is
 the single most important thing to understand about the current design:
 
-| | kprobe path (default) | [fanotify exec gate](Fanotify-Exec-Gate) (opt-in) |
+| | kprobe path | [fanotify exec gate](Fanotify-Exec-Gate) |
 |---|---|---|
 | Lives in | `av.ko` | `avd` |
 | Sees | a pathname copied with `strncpy_from_user()` | an fd to the file the kernel resolved |
 | Enforces by | `SIGKILL` *after* `execve()` committed | `FAN_DENY` *before* the image runs |
 | Issue #2's two gaps | **both present** | **both closed by construction** |
-| Scope | every exec, always | only marked mounts, only when enabled |
+| Scope | every exec, always | only marked mounts (gate is on by default, inactive without `AVD_FANOTIFY_MARK`) |
 
 The gate is a **split, not a migration**. The module keeps its kprobes for
 everything behavioral — `behavior.c`'s rapid-write window, protected-path

@@ -2,8 +2,9 @@
 
 A Linux kernel-level antivirus built incrementally: from bare LKM basics,
 through kprobe-based syscall hooking, to signature-based detection,
-YARA/heuristic/entropy/fuzzy-hash scanning, behavioral heuristics, and an
-opt-in fanotify exec gate. `av/` is the single evolving kernel module —
+YARA/heuristic/entropy/fuzzy-hash scanning, behavioral heuristics, and a
+default-on fanotify exec gate that activates once at least one mount is
+configured for it. `av/` is the single evolving kernel module —
 milestones are marked with git tags, not parallel folders.
 
 The [README](https://github.com/keanehatescoding/antivirus_arm64#readme) is
@@ -30,7 +31,7 @@ Start with [Architecture](Architecture) for why the split falls where it does.
 - [Architecture](Architecture) — kernel vs. userspace, the quarantine scope rule, kernel taint checks
 - [Kernel Module](Kernel-Module) — the kprobe set, why arm64 only, `/proc` interfaces, persistence
 - [avd Daemon](avd-Daemon) — the scan pipeline, quarantine and its TOCTOU handling, every tunable
-- [Fanotify Exec Gate](Fanotify-Exec-Gate) — the opt-in `FAN_OPEN_EXEC_PERM` path that closes issue #2's two exec gaps
+- [Fanotify Exec Gate](Fanotify-Exec-Gate) — the `FAN_OPEN_EXEC_PERM` path (default-on, activates on `AVD_FANOTIFY_MARK`) that closes issue #2's two exec gaps
 - [avctl CLI](avctl-CLI) / [av-gui](av-gui) — the management surfaces
 
 **Detection**
@@ -61,7 +62,9 @@ the wrong thing on a real machine. Specifically worth knowing up front:
 - **Issue #2's exec gap is real and only conditionally closed.** The kprobe
   path still computes its verdict from a pathname it copied itself. The
   [fanotify exec gate](Fanotify-Exec-Gate) closes both halves by construction,
-  but only on marked mounts and only when explicitly switched on.
+  but only on marked mounts — the gate is on by default and activates as soon
+  as `AVD_FANOTIFY_MARK=<mountpoint>[:...]` names at least one mount, and an
+  install with no mark configured is still in the kprobe-only state.
 - **No detection threshold here was tuned against a real malware corpus.**
   Every number (fuzzy-hash scores, entropy cutoffs, the rapid-write window)
   was calibrated against test fixtures and real clean binaries.
